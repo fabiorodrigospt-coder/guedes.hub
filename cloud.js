@@ -10,7 +10,9 @@ const SAL = 'guedes-salgados-v1';
 const records = new Map([[HISTORY,'gh_pedidos'],[PROD,'gh_operacao_central'],[SAL,'gh_operacao_central']]);
 const unitKeys = new Set(['gh27-pedido-guiado-catalogo-v2','gh43-pedido-modelos-v1','gh38-politicas-estoque-v1','guedes-hub-2.2-rascunhos','guedes_hub_install_invite_dismissed_v1']);
 let user=null, profile=null, units=[], queue=[], memory=new Map(), view=new Map(), remote=new Map(), timer, flushing=false, loaded=false, frameDirty=false, revision=0, loading=false, lastSuccess='', connectionError='';
-let acessos=[],accessChanged=false;
+let acessos=[],accessChanged=false,authBusy=true,authEpoch=0;
+function authPending(pending,label="Entrar"){authBusy=pending;$('enter').disabled=pending;$('enter').textContent=label;$('forgotPassword').disabled=pending;}
+function assertAccount(actor,epoch){if(user?.id!==actor||authEpoch!==epoch)throw Error("A sessão mudou. Entre novamente.");}
 const recoveryQuery=new URLSearchParams(window.location.search), recoveryHash=new URLSearchParams(window.location.hash.slice(1));
 let passwordRecoveryMode=recoveryQuery.has('code')||recoveryHash.get('type')==='recovery'||sessionStorage.getItem('gh-password-recovery-mode')==='1';
 let passwordRecoverySession=false;
@@ -19,7 +21,7 @@ const moduleKey=key=>key===HISTORY?'pedidos':key===PROD?'producao':key===SAL?'sa
 function permission(modulo){if(admin())return {modulo,leitura:'todos',edicao:'todos',criar:true,unidades:units.map(u=>u.codigo)};return acessos.find(a=>a.modulo===modulo)||(!profile?.acesso_configurado&&profile?.perfil==='unidade'&&modulo==='pedidos'?{modulo,leitura:'proprios',edicao:'proprios',criar:true,unidades:[]}:null);}
 const canModule=m=>!accessChanged&&profile?.ativo!==false&&!!permission(m);
 function canRecord(key,id,action,record){
- if(accessChanged||profile?.ativo===false)return false;if(admin())return true;
+ if(!user||!profile||accessChanged||profile.ativo===false)return false;if(admin())return true;
  const m=moduleKey(key),p=permission(m);if(!p)return false;
  const row=view.get(recordid(key,id));const owner=row?.criado_por||user.id,casa=record?.unit||row?.unidade_codigo;
  const ownHouse=m!=='pedidos'||casa===profile.unidade_codigo||p.unidades.includes(casa);
@@ -28,13 +30,15 @@ function canRecord(key,id,action,record){
  return (action==='ler'?[p.leitura,p.edicao]:[p.edicao]).some(rule=>rule==='todos'||rule==='proprios'&&owner===user.id&&ownHouse||m==='pedidos'&&rule==='unidade'&&casa===profile.unidade_codigo||m==='pedidos'&&rule==='selecionadas'&&ownHouse);
 }
 async function loadAccess(initial=false){
- const result=await client.from('gh_perfis').select('*').eq('usuario_id',user.id).single();if(result.error)throw result.error;
+ const actor=user?.id,epoch=authEpoch;if(!actor)throw Error('Entre novamente para confirmar sua sessão.');
+ const result=await client.from('gh_perfis').select('*').eq('usuario_id',actor).single();assertAccount(actor,epoch);
+ if(result.error||!result.data){if(initial)throw Error('Usuário sem perfil autorizado. Peça ao administrador para configurar seu acesso.');throw result.error||Error('Perfil não encontrado.');}
  const p=result.data;
- if(p.ativo===false||(!initial&&p.revisao_acesso!==profile.revisao_acesso)){
+ if(p.ativo===false||(!initial&&p.revisao_acesso!==profile?.revisao_acesso)){
   accessChanged=true;window.GHCloud.ready=false;memory=new Map();view=new Map();remote=new Map();$('appFrame').hidden=true;$('appNav').replaceChildren();$('orderRows').replaceChildren();$('auditRows').replaceChildren();
   throw Error(p.ativo===false?'Conta desativada. Entre em contato com o administrador.':'Seus acessos foram alterados. Exporte pendências, saia e entre novamente para carregar as novas permissões.');
  }
- const r=await client.from('gh_acessos').select('*').eq('usuario_id',user.id);if(r.error)throw r.error;
+ const r=await client.from('gh_acessos').select('*').eq('usuario_id',actor);assertAccount(actor,epoch);if(r.error)throw r.error;if(!Array.isArray(r.data))throw Error('Não foi possível carregar as permissões.');
  profile=p;acessos=r.data;
 }
 const clone = x => JSON.parse(JSON.stringify(x));
@@ -108,16 +112,16 @@ async function fetchRemote(){
  await Promise.all(names.map(async name=>data[name]=(name==='gh_operacao_central'&&!canModule('producao')&&!canModule('salgados')||name==='gh_pedidos'&&!canModule('pedidos'))?[]:await all(name)));
  return data;
 }
-function mount(){frameDirty=false;const frame=$('appFrame');frame.hidden=false;frame.src='workspace.html?v=5.10.0';}
+function mount(){frameDirty=false;const frame=$('appFrame');frame.hidden=false;frame.src='workspace.html?v=5.10.1';}
 async function load(reload=false){
  if(loading||flushing||!user||!navigator.onLine)return;
- loading=true;const actor=user.id;
- try{const data=await fetchRemote();if(user?.id!==actor)return;remote=new Map(Object.entries(data));renderOrders();if(reload){buildView(data);mount();notice('');}else if(!loaded){buildView(data);loaded=true;window.GHCloud.ready=true;mount();}else{
+ loading=true;const actor=user.id,epoch=authEpoch;
+ try{const data=await fetchRemote();if(user?.id!==actor||authEpoch!==epoch)return;remote=new Map(Object.entries(data));renderOrders();if(reload){buildView(data);mount();notice('');}else if(!loaded){buildView(data);loaded=true;window.GHCloud.ready=true;mount();}else{
   const changes=Object.entries(data).some(([table,rows])=>rows.some(r=>{let id;if(table==='gh_documentos')id=docid(r.escopo,r.chave);else{const key=table==='gh_pedidos'?HISTORY:r.modulo==='producao'?PROD:SAL;id=recordid(key,r.dados.id||r.id);}return view.get(id)?.versao!==r.versao;}));
   if(changes&&!queue.length)notice('Há dados novos no banco. Use Atualizar dados para carregar na área de trabalho sem perder o formulário aberto.');
  }
  connectionError='';if(!queue.length&&['Alteração preservada','Sem conexão:','Não foi possível atualizar:'].some(prefix=>$('notice').textContent.startsWith(prefix)))notice('');status();
- }catch(e){if(user?.id===actor)report('Não foi possível atualizar: '+(e.message||String(e)));}finally{loading=false;}
+ }catch(e){if(user?.id===actor&&authEpoch===epoch)report('Não foi possível atualizar: '+(e.message||String(e)));}finally{loading=false;}
 }
 function queryIdentity(q,op){return op.escopo?q.eq('escopo',op.escopo).eq('chave',op.key):q.eq('id',op.dbid);}
 function matches(row,op){if(op.escopo)return row.valor===op.value;return same(row.dados,op.record)&&(op.key!==HISTORY||row.status===op.targetStatus);}
@@ -229,23 +233,25 @@ async function importLocal(){
  notice(count+' registro(s)/configuração(ões) encaminhado(s) à fila; '+skipped+' item(ns) preservado(s) sem importar por diferença ou formato. Confira a sincronização.');await flush();
 }
 async function initialize(account){
- if(loading||user?.id===account.id&&loaded)return;
+ if(!account?.id)throw Error('Não foi possível confirmar a sessão. Entre novamente.');
+ if(user?.id===account.id&&loaded)return;
+ const actor=account.id,epoch=++authEpoch;
  try{
   user=account;profile=null;acessos=[];accessChanged=false;loaded=false;window.GHCloud.ready=false;$('appFrame').hidden=true;$('appFrame').removeAttribute('src');
-  const p=await client.from('gh_perfis').select('*').eq('usuario_id',user.id).single();if(p.error)throw Error('Usuário sem perfil autorizado. Peça ao administrador para configurar seu acesso.');profile=p.data;await loadAccess(true);
-  const u=await client.from('gh_unidades').select('*').order('codigo');if(u.error)throw u.error;units=u.data;
+  await loadAccess(true);assertAccount(actor,epoch);
+  const u=await client.from('gh_unidades').select('*').order('codigo');assertAccount(actor,epoch);if(u.error)throw u.error;if(!Array.isArray(u.data))throw Error('Não foi possível carregar as unidades.');units=u.data;
   try{const saved=JSON.parse(localStorage.getItem(qkey())||'[]');if(!Array.isArray(saved))throw Error();queue=saved;revision=Math.max(0,...queue.map(x=>x.rev||0));}catch{throw Error('Fila local ilegível. Preserve os dados deste navegador antes de continuar.');}
   window.GHCloud.admin=admin();window.GHCloud.unitList=units.map(u=>[u.codigo,u.nome]);
   $('identity').textContent=profile.nome+' · '+(admin()?'Administrador':profile.unidade_codigo||'Equipe');
-  $('importLocal').hidden=!admin();$('login').hidden=true;$('workspace').hidden=false;await load();if(!loaded)throw Error('Não foi possível carregar os dados.');await flush();
- }catch(e){$('loginError').textContent=e.message;$('login').hidden=false;$('workspace').hidden=true;user=null;profile=null;loaded=false;}
+  $('importLocal').hidden=!admin();$('login').hidden=true;$('workspace').hidden=false;await load();assertAccount(actor,epoch);if(!loaded)throw Error('Não foi possível carregar os dados.');await flush();
+ }catch(e){if(authEpoch===epoch)clearAccount();throw e;}
 }
-function clearAccount(){$('settingsDialog')?.close();window.GHCloud.ready=false;loaded=false;user=null;profile=null;units=[];acessos=[];accessChanged=false;queue=[];memory=new Map();view=new Map();remote=new Map();$('appFrame').removeAttribute('src');$('appFrame').hidden=true;$('workspace').hidden=true;$('login').hidden=false;$('orderRows').replaceChildren();$('auditRows').replaceChildren();clearTimeout(timer);}
+function clearAccount(){authEpoch++;$('settingsDialog')?.close();window.GHCloud.ready=false;window.GHCloud.admin=false;window.GHCloud.unitList=[];loaded=false;user=null;profile=null;units=[];acessos=[];accessChanged=false;queue=[];memory=new Map();view=new Map();remote=new Map();$('appFrame').removeAttribute('src');$('appFrame').hidden=true;$('workspace').hidden=true;$('login').hidden=false;$('orderRows').replaceChildren();$('auditRows').replaceChildren();clearTimeout(timer);}
 window.GHCloud={ready:false,admin:false,unitList:[],stockRole:()=>admin()||profile?.cargo==='lider',passwordRecoveryActive:()=>passwordRecoverySession,requestPasswordRecovery:async email=>{const redirectTo=window.location.origin+window.location.pathname;const {error}=await client.auth.resetPasswordForEmail(email,{redirectTo});if(error)throw error;},updatePassword:async password=>{const {error}=await client.auth.updateUser({password});if(error)throw error;},finishPasswordRecovery:async()=>{passwordRecoveryMode=false;passwordRecoverySession=false;sessionStorage.removeItem('gh-password-recovery-mode');history.replaceState(null,'',window.location.pathname);const {error}=await client.auth.signOut({scope:'local'});if(error)throw error;},keys:()=>[...memory.keys()],get:key=>memory.get(key)??null,set:storageSet,dirty:()=>frameDirty=true,report,canModule,canRecord,permission,saveState,currentName:()=>profile?.nome||'',productionSuffix:()=>admin()?'':'-P'+profile.codigo_relatorio,stock:async(action,payload)=>{if(!user||!loaded||accessChanged)throw Error('Entre novamente para confirmar seu acesso ao estoque.');const names={consultar:'gh_estoque_consultar',lancar:'gh_estoque_lancar',responsavel:'gh_configurar_lider_estoque'};const fn=names[action];if(!fn)throw Error('Ação de estoque inválida.');const args=action==='lancar'?{movimento:payload}:action==='responsavel'?{categoria_nova:payload.categoria,usuario_novo:payload.usuario_id}:{ };const {data,error}=await client.rpc(fn,args);if(error)throw error;return data;},manageUsers:async body=>{if(!admin()||accessChanged)throw Error('Cadastro exclusivo do administrador.');const {data,error}=await client.functions.invoke('gh-usuarios',{body});if(error){let message='Não foi possível concluir o cadastro. Atualize a lista antes de repetir.';try{message=(await error.context.json()).error||message}catch{}throw Error(message)}if(data?.error)throw Error(data.error);return data;}};
-$('loginForm').onsubmit=async e=>{e.preventDefault();$('enter').disabled=true;$('loginError').textContent='';try{const login=$('email').value.trim();let data,error;
+$('loginForm').onsubmit=async e=>{e.preventDefault();if(authBusy||passwordRecoverySession)return;authPending(true,'Entrando…');$('loginError').textContent='';try{const login=$('email').value.trim();let data,error;
 if(login.includes('@'))({data,error}=await client.auth.signInWithPassword({email:login,password:$('password').value}));
-else {const r=await client.functions.invoke('gh-login',{body:{login,senha:$('password').value}});if(r.error){let message='Não foi possível entrar.';try{message=(await r.error.context.json()).error||message}catch{}throw Error(message)}if(r.data?.error)throw Error(r.data.error);({data,error}=await client.auth.setSession({access_token:r.data.access_token,refresh_token:r.data.refresh_token}));}
-$('password').value='';if(error)throw error;await initialize(data.user);}catch(err){$('loginError').textContent=err.message||'Não foi possível entrar.';}finally{$('password').value='';$('enter').disabled=false;}};
+else {const r=await client.functions.invoke('gh-login',{body:{login,senha:$('password').value}});if(r.error){let message='Não foi possível entrar.';try{message=(await r.error.context.json()).error||message}catch{}throw Error(message)}if(r.data?.error)throw Error(r.data.error);if(!r.data?.access_token||!r.data?.refresh_token)throw Error('Não foi possível confirmar a sessão. Entre novamente.');({data,error}=await client.auth.setSession({access_token:r.data.access_token,refresh_token:r.data.refresh_token}));}
+$('password').value='';if(error)throw error;if(!data?.user?.id||!data?.session)throw Error('Não foi possível confirmar a sessão. Entre novamente.');await initialize(data.user);}catch(err){$('loginError').textContent=err.message||'Não foi possível entrar.';}finally{$('password').value='';authPending(false);}};
 $('logout').onclick=async()=>{if(queue.length&&!confirm('Há alterações pendentes preservadas neste navegador para esta conta. Sair mesmo assim?'))return;if(flushing){notice('Aguarde a operação em andamento antes de sair.');return;}clearAccount();await client.auth.signOut({scope:'local'});};
 $('refresh').onclick=async()=>{if(queue.length){notice('Sincronize ou resolva as pendências antes de atualizar.');return;}if(frameDirty&&!confirm('Atualizar a área de trabalho? Campos ainda não salvos serão descartados.'))return;await load(true);};
 $('retry').onclick=async()=>{queue.forEach(x=>x.error=null);persist();connectionError='';await flush();};
@@ -298,9 +304,11 @@ window.addEventListener('online',()=>{connectionError='';queue.forEach(x=>{if(x.
 function persistIfUser(){if(user)persist();}
 window.addEventListener('offline',()=>{if(user)report('Sem conexão: alterações ficam pendentes neste aparelho. Não limpe os dados do navegador.');});
 window.addEventListener('beforeunload',e=>{if(queue.length||frameDirty){e.preventDefault();e.returnValue='';}});
-client.auth.onAuthStateChange((event,session)=>{if(event==='PASSWORD_RECOVERY'||event==='INITIAL_SESSION'&&passwordRecoveryMode&&session){passwordRecoveryMode=true;passwordRecoverySession=true;sessionStorage.setItem('gh-password-recovery-mode','1');window.dispatchEvent(new Event('gh-password-recovery'));}if(event==='SIGNED_OUT'){passwordRecoveryMode=false;passwordRecoverySession=false;sessionStorage.removeItem('gh-password-recovery-mode');clearAccount();}else if(session&&user&&session.user.id!==user.id)clearAccount();});
+client.auth.onAuthStateChange((event,session)=>{if(event==='PASSWORD_RECOVERY'||event==='INITIAL_SESSION'&&passwordRecoveryMode&&session){passwordRecoveryMode=true;passwordRecoverySession=true;sessionStorage.setItem('gh-password-recovery-mode','1');window.dispatchEvent(new Event('gh-password-recovery'));}if(event==='SIGNED_OUT'){passwordRecoveryMode=false;passwordRecoverySession=false;sessionStorage.removeItem('gh-password-recovery-mode');clearAccount();}else if(session&&user&&session.user?.id!==user.id)clearAccount();});
 setInterval(()=>{if(loaded&&document.visibilityState==='visible'){flush();}},15000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&loaded)flush();});
-client.auth.getUser().then(({data})=>{if(data?.user&&!passwordRecoveryMode)initialize(data.user);}).catch(()=>{});
+// Serializa a restauração e o login manual: nunca inicialize duas sessões em paralelo.
+authPending(true,'Verificando sessão…');
+(async()=>{try{const {data,error}=await client.auth.getUser();if(!error&&data?.user?.id&&!passwordRecoveryMode)await initialize(data.user);}catch(e){$('loginError').textContent=e.message||'Não foi possível restaurar a sessão. Entre novamente.';}finally{authPending(false);}})();
 if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 })();
